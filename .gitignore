@@ -1,0 +1,6 @@
+.DS_Store
+/PRBar.app/
+/smoke
+/status-*.png
+/popover-*.png
+/.build/
