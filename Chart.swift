@@ -1,10 +1,26 @@
 import AppKit
 import SwiftUI
 
+enum RefreshInterval: Int, CaseIterable {
+  case fiveSeconds = 5
+  case tenSeconds = 10
+  case fifteenSeconds = 15
+  case thirtySeconds = 30
+  case minute = 60
+  case fiveMinutes = 300
+  case tenMinutes = 600
+
+  var title: String { rawValue < 60 ? "\(rawValue)s" : "\(rawValue / 60)m" }
+}
+
 struct Dashboard: View {
   @Binding var period: Period
+  @Binding var interval: RefreshInterval
   let dates: [Date]?
   let message: String
+  let now: Date
+  let updated: Date?
+  @State private var hover: Double?
   let refresh: () -> Void
 
   var body: some View {
@@ -18,16 +34,33 @@ struct Dashboard: View {
       .pickerStyle(.segmented)
 
       if let dates {
-        let counts = period.counts(dates)
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-          Text(counts.last ?? 0, format: .number)
+        let series = Velocity(period, dates: dates, now: now)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(series.total, format: .number)
             .font(.system(size: 28, weight: .semibold, design: .rounded))
             .monospacedDigit()
           Text(summary).foregroundStyle(.secondary)
-          Spacer()
+          Spacer(minLength: 0)
+          Text("\(series.change) vs prior \(period.title.lowercased())")
+            .font(.caption)
+            .help("\(series.previous) merged by the same local cutoff last period")
         }
-        sparkline(counts)
-        endpoints(counts.count)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        sparkline(series)
+        HStack {
+          if let hover, let bucket = series.selection(hover) {
+            Text(detail(bucket))
+          } else {
+            Text(axis(series.start))
+            Spacer()
+            Text(axis(series.end))
+          }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
       } else {
         Text(message.isEmpty ? "Loading…" : message)
           .multilineTextAlignment(.center)
@@ -35,6 +68,10 @@ struct Dashboard: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
 
+      if let updated {
+        Text("Updated \(updated.formatted(date: .abbreviated, time: .standard))")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       Divider()
       HStack {
         if dates != nil {
@@ -45,6 +82,15 @@ struct Dashboard: View {
             .help(message)
         }
         Spacer(minLength: 0)
+        Picker("Auto refresh", selection: $interval) {
+          ForEach(RefreshInterval.allCases, id: \.self) { option in
+            Text(option.title).tag(option)
+          }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
+        .help("Auto refresh every \(interval.title)")
         Button(action: refresh) {
           Label("Refresh", systemImage: "arrow.clockwise")
         }
@@ -55,7 +101,7 @@ struct Dashboard: View {
       .controlSize(.small)
     }
     .padding(16)
-    .frame(width: 330, height: 240)
+    .frame(width: 350, height: 260)
   }
 
   private var summary: String {
@@ -66,60 +112,64 @@ struct Dashboard: View {
     }
   }
 
-  private func endpoints(_ count: Int) -> some View {
-    let calendar = Calendar.current
-    let now = Date.now
-    let unit: Calendar.Component =
-      switch period {
-      case .day: .day
-      case .week: .weekOfYear
-      case .month: .month
-      }
-    let start = calendar.dateInterval(of: unit, for: now)?.start ?? now
-    let first = calendar.date(byAdding: unit, value: 1 - count, to: start) ?? start
-    let style =
-      period == .month ? Date.FormatStyle().month().year() : Date.FormatStyle().month().day()
-    return HStack {
-      Text(first, format: style)
-      Spacer()
-      Text(start, format: style)
-    }
-    .font(.caption)
-    .foregroundStyle(.secondary)
+  private func axis(_ date: Date) -> String {
+    period == .day
+      ? date.formatted(date: .omitted, time: .shortened)
+      : date.formatted(.dateTime.month().day())
   }
 
-  private func sparkline(_ counts: [Int]) -> some View {
-    Canvas { context, size in
-      guard !counts.isEmpty else { return }
-      let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 4, dy: 4)
-      let scale = bounds.height / CGFloat(max(1, counts.max() ?? 0))
-      let step = bounds.width / CGFloat(max(1, counts.count - 1))
-      var line = Path()
-      for (index, count) in counts.enumerated() {
-        let point = CGPoint(
-          x: bounds.minX + CGFloat(index) * step,
-          y: bounds.maxY - CGFloat(count) * scale)
-        if index == 0 { line.move(to: point) } else { line.addLine(to: point) }
+  private func detail(_ bucket: Velocity.Bucket) -> String {
+    let label =
+      period == .day
+      ? "\(axis(bucket.start))–\(axis(bucket.end))" : axis(bucket.start)
+    return "\(label) · \(bucket.count) merged · \(bucket.total) total"
+  }
+
+  private func sparkline(_ series: Velocity) -> some View {
+    GeometryReader { geometry in
+      Canvas { context, size in
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 5, dy: 5)
+        let scale = bounds.height / CGFloat(max(1, series.total))
+        var line = Path()
+        line.move(to: CGPoint(x: bounds.minX, y: bounds.maxY))
+        for bucket in series.buckets {
+          line.addLine(
+            to: CGPoint(
+              x: bounds.minX + series.fraction(bucket.end) * bounds.width,
+              y: bounds.maxY - CGFloat(bucket.total) * scale))
+        }
+        guard let end = line.currentPoint else { return }
+        var guide = Path()
+        guide.move(to: CGPoint(x: end.x, y: bounds.minY))
+        guide.addLine(to: CGPoint(x: end.x, y: bounds.maxY))
+        context.stroke(guide, with: .color(.secondary), style: StrokeStyle(dash: [3, 3]))
+        var area = line
+        area.addLine(to: CGPoint(x: end.x, y: bounds.maxY))
+        area.addLine(to: CGPoint(x: bounds.minX, y: bounds.maxY))
+        area.closeSubpath()
+        let accent = Color.accentColor
+        context.fill(
+          area,
+          with: .linearGradient(
+            Gradient(colors: [accent.opacity(0.24), accent.opacity(0.02)]),
+            startPoint: CGPoint(x: 0, y: bounds.minY), endPoint: CGPoint(x: 0, y: bounds.maxY)))
+        context.stroke(
+          line, with: .color(accent),
+          style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+        context.fill(
+          Path(ellipseIn: CGRect(x: end.x - 3.5, y: end.y - 3.5, width: 7, height: 7)),
+          with: .color(accent))
       }
-      guard let end = line.currentPoint else { return }
-      var area = line
-      area.addLine(to: CGPoint(x: end.x, y: bounds.maxY))
-      area.addLine(to: CGPoint(x: bounds.minX, y: bounds.maxY))
-      area.closeSubpath()
-      let accent = Color.accentColor
-      context.fill(
-        area,
-        with: .linearGradient(
-          Gradient(colors: [accent.opacity(0.24), accent.opacity(0.02)]),
-          startPoint: CGPoint(x: 0, y: bounds.minY), endPoint: CGPoint(x: 0, y: bounds.maxY)))
-      context.stroke(
-        line, with: .color(accent),
-        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-      context.fill(
-        Path(ellipseIn: CGRect(x: end.x - 3.5, y: end.y - 3.5, width: 7, height: 7)),
-        with: .color(accent))
+      .contentShape(Rectangle())
+      .onContinuousHover { phase in
+        if case .active(let point) = phase {
+          hover = (point.x - 5) / max(1, geometry.size.width - 10)
+        } else {
+          hover = nil
+        }
+      }
     }
-    .accessibilityLabel("\(period.title) merges, oldest first")
-    .accessibilityValue(counts.map { String($0) }.joined(separator: ", "))
+    .accessibilityLabel("\(period.title) cumulative merges")
+    .accessibilityValue(series.buckets.map(detail).joined(separator: ", "))
   }
 }
