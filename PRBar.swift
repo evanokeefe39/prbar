@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @MainActor
@@ -28,11 +29,43 @@ final class PRBar: NSObject, NSApplicationDelegate {
   private var loading = false
 
   static func main() {
+    if CommandLine.arguments.dropFirst().elementsEqual(["--register-login"]) {
+      registerLogin()
+      return
+    }
     let app = NSApplication.shared
     let delegate = PRBar()
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     withExtendedLifetime(delegate) { app.run() }
+  }
+
+  private static func registerLogin() {
+    guard Bundle.main.bundleURL.pathExtension == "app" else {
+      print("Run --register-login from the signed PRBar.app bundle.")
+      exit(EXIT_FAILURE)
+    }
+    let service = SMAppService.mainApp
+    do {
+      if service.status == .notRegistered { try service.register() }
+    } catch {
+      print(
+        "Login registration failed: \(error.localizedDescription) (status \(service.status.rawValue))"
+      )
+      exit(EXIT_FAILURE)
+    }
+    switch service.status {
+    case .enabled: print("Open at Login: enabled")
+    case .requiresApproval:
+      print(
+        "Open at Login: requires approval in System Settings > General > Login Items & Extensions")
+    case .notRegistered, .notFound:
+      print("Open at Login: not registered or app not found")
+      exit(EXIT_FAILURE)
+    @unknown default:
+      print("Open at Login: unknown status \(service.status.rawValue)")
+      exit(EXIT_FAILURE)
+    }
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,6 +75,7 @@ final class PRBar: NSObject, NSApplicationDelegate {
     button.imagePosition = .imageLeading
     button.target = self
     button.action = #selector(toggle)
+    state.dates = GitHub.cachedDates()
     popover.behavior = .transient
     popover.contentViewController = NSHostingController(
       rootView: Panel(state: state) { [weak self] in

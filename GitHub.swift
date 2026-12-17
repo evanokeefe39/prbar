@@ -55,7 +55,10 @@ enum GitHub {
 
   private struct Response: Decodable {
     struct ViewerData: Decodable { let viewer: Viewer }
-    struct Viewer: Decodable { let pullRequests: Page }
+    struct Viewer: Decodable {
+      let id: String
+      let pullRequests: Page
+    }
     struct Page: Decodable {
       let nodes: [Node]
       let pageInfo: PageInfo
@@ -77,6 +80,7 @@ enum GitHub {
   private static let query = """
     query($cursor: String) {
       viewer {
+        id
         pullRequests(first: 100, after: $cursor, states: [MERGED],
                      orderBy: {field: UPDATED_AT, direction: DESC}) {
           nodes { id mergedAt updatedAt }
@@ -94,27 +98,94 @@ enum GitHub {
     }
   }
 
-  private static func load() throws -> [Date] {
-    let cutoff = Period.month.starts(in: .current, now: Date())[0]
-    var cursor: String?
-    var seen = Set<String>()
-    var dates: [Date] = []
-    while true {
-      let page = try request(after: cursor)
-      for node in page.nodes {
-        // Older merges can still have recent updates.
-        if node.updatedAt < cutoff { return dates }
-        if node.mergedAt >= cutoff, seen.insert(node.id).inserted {
-          dates.append(node.mergedAt)
-        }
+  private struct Cache: Codable {
+    let viewerID: String
+    let syncStartedAt: Date
+    let cutoff: Date
+    var merges: [String: Date]
+
+    static var url: URL? {
+      FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("PRBar", isDirectory: true)
+        .appendingPathComponent("merges-v1.json")
+    }
+
+    static func read(now: Date, cutoff: Date) -> Cache? {
+      guard let url, let data = try? Data(contentsOf: url),
+        var cache = try? JSONDecoder().decode(Cache.self, from: data),
+        !cache.viewerID.isEmpty, cache.syncStartedAt <= now, cache.cutoff <= cutoff,
+        cache.cutoff <= cache.syncStartedAt,
+        cache.merges.allSatisfy({ !$0.key.isEmpty && $0.value >= cache.cutoff && $0.value <= now })
+      else { return nil }
+      if cache.cutoff < cutoff {
+        cache.merges = cache.merges.filter { $0.value >= cutoff }
       }
-      guard page.pageInfo.hasNextPage else { return dates }
-      guard let next = page.pageInfo.endCursor, next != cursor else { throw Failure.response }
-      cursor = next
+      return cache
+    }
+
+    func save() throws {
+      guard let url = Self.url else { throw CocoaError(.fileNoSuchFile) }
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
   }
 
-  private static func request(after cursor: String?) throws -> Response.Page {
+  // Last known viewer only; the first network page establishes the current account.
+  static func cachedDates() -> [Date]? {
+    let now = Date()
+    let cutoff = Period.month.starts(in: .current, now: now)[0]
+    guard let cache = Cache.read(now: now, cutoff: cutoff) else { return nil }
+    return Array(cache.merges.values)
+  }
+
+  private static func load() throws -> [Date] {
+    let startedAt = Date()
+    let cutoff = Period.month.starts(in: .current, now: startedAt)[0]
+    var viewer = try request(after: nil)
+    let viewerID = viewer.id
+    guard !viewerID.isEmpty else { throw Failure.response }
+    var cache = Cache(viewerID: viewerID, syncStartedAt: startedAt, cutoff: cutoff, merges: [:])
+    var since = cutoff
+    if let previous = Cache.read(now: startedAt, cutoff: cutoff), previous.viewerID == viewerID {
+      cache.merges = previous.merges
+      // Replay five minutes for clock skew and delayed updates, including boundary ties.
+      since = max(cutoff, previous.syncStartedAt.addingTimeInterval(-300))
+    }
+
+    #if DEBUG
+      var pages = 0
+      defer { print("GitHub pages: \(pages)") }
+    #endif
+    var cursors = Set<String>()
+    pagination: while true {
+      #if DEBUG
+        pages += 1
+      #endif
+      let page = viewer.pullRequests
+      for node in page.nodes {
+        // Older merges can still have recent updates.
+        if node.updatedAt < since { break pagination }
+        guard !node.id.isEmpty else { throw Failure.response }
+        if node.mergedAt >= cutoff { cache.merges[node.id] = node.mergedAt }
+      }
+      guard page.pageInfo.hasNextPage else { break }
+      guard let next = page.pageInfo.endCursor, !next.isEmpty, cursors.insert(next).inserted
+      else { throw Failure.response }
+      viewer = try request(after: next)
+      guard viewer.id == viewerID else { throw Failure.response }
+    }
+
+    // Publish the watermark and results together, only after successful pagination.
+    do { try cache.save() } catch {
+      #if DEBUG
+        print("Could not save GitHub cache: \(error.localizedDescription)")
+      #endif
+    }
+    return Array(cache.merges.values)
+  }
+
+  private static func request(after cursor: String?) throws -> Response.Viewer {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/gh")
     var arguments = ["api", "graphql", "-f", "query=\(query)"]
@@ -134,6 +205,6 @@ enum GitHub {
     guard let response = try? decoder.decode(Response.self, from: bytes),
       response.errors?.isEmpty != false
     else { throw Failure.response }
-    return response.data.viewer.pullRequests
+    return response.data.viewer
   }
 }

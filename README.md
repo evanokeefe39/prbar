@@ -22,6 +22,16 @@ open PRBar.app
 
 PRBar runs without a Dock icon. To keep it handy, move `PRBar.app` to Applications.
 
+## Start at login (optional)
+
+After moving the signed app to Applications, run:
+
+```sh
+/Applications/PRBar.app/Contents/MacOS/PRBar --register-login
+```
+
+The command reports the login item status and exits without opening PRBar. If approval is needed, enable PRBar in **System Settings → General → Login Items & Extensions**. You can also turn it off there. Launching PRBar normally never registers it.
+
 ## Reading the chart
 
 | View | History | Latest point |
@@ -32,7 +42,7 @@ PRBar runs without a Dock icon. To keep it handy, move `PRBar.app` to Applicatio
 
 PRBar counts pull requests you authored by their merge date, regardless of who merged them. The last point covers the current period so far. The menu bar always shows today’s count.
 
-PRBar fetches data from GitHub on launch and every 10 minutes. Click **Refresh** to update immediately. If the request fails, check `gh auth status` and confirm your account has access to the repositories you expect.
+PRBar shows cached merge dates immediately when available, then refreshes on launch and every 10 minutes. Incremental refreshes reuse saved history and fetch recent changes from GitHub. Click **Refresh** to update immediately. If a request fails, the last known counts stay visible and may be out of date. Check `gh auth status` and confirm your account has access to the repositories you expect.
 
 ## License
 
