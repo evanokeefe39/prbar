@@ -5,9 +5,9 @@ import SwiftUI
 @MainActor
 private final class DashboardState: ObservableObject {
   @Published var period = Period.day
-  @Published var interval =
-    RefreshInterval(
-      rawValue: UserDefaults.standard.integer(forKey: "refreshSeconds")) ?? .thirtySeconds
+  @Published var settings = AppSettings.standard
+  @Published var issue: SettingsError?
+  @Published var showingSettings = false
   @Published var dates: [Date]?
   @Published var message = "Loading…"
   @Published var now = Date()
@@ -16,14 +16,27 @@ private final class DashboardState: ObservableObject {
 
 private struct Panel: View {
   @ObservedObject var state: DashboardState
-  let selectInterval: (RefreshInterval) -> Void
+  let apply: (AppSettings) -> Void
   let refresh: () -> Void
+  let openSettings: () -> Void
+  let closeSettings: () -> Void
+  let reveal: () -> Void
 
   var body: some View {
-    Dashboard(
-      period: $state.period, interval: Binding(get: { state.interval }, set: selectInterval),
-      dates: state.dates, message: state.message, now: state.now, updated: state.updated,
-      refresh: refresh)
+    Group {
+      if state.showingSettings {
+        SettingsPanel(
+          settings: Binding(get: { state.settings }, set: apply),
+          issue: state.issue,
+          reveal: reveal,
+          done: closeSettings)
+      } else {
+        Dashboard(
+          period: $state.period, settings: state.settings, issue: state.issue, dates: state.dates,
+          message: state.message, now: state.now, updated: state.updated,
+          refresh: refresh, openSettings: openSettings)
+      }
+    }
   }
 }
 
@@ -33,11 +46,16 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private var outsideClickMonitor: Any?
   private var closingPopover = false
   private let state = DashboardState()
+  private var store = SettingsStore()
   private let popover = NSPopover()
   private lazy var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
   private var loading = false
   private var timer: Timer?
   private var lastStart: ContinuousClock.Instant?
+  #if DEBUG
+    private static let smokeFlag = CommandLine.arguments.contains("--smoke")
+    private static let settingsSmokeFlag = CommandLine.arguments.contains("--settings-smoke")
+  #endif
 
   static func main() {
     if CommandLine.arguments.dropFirst().elementsEqual(["--register-login"]) {
@@ -81,6 +99,14 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     AppLog.app.debug("startup")
+    #if DEBUG
+      if Self.settingsSmokeFlag {
+        let directory = FileManager.default.temporaryDirectory
+          .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        store = SettingsStore(fileURL: directory.appendingPathComponent("settings.json"), defaults: nil)
+      }
+    #endif
+    loadSettings()
     guard let button = item.button else { fatalError("Missing menu button") }
     button.image = NSImage(
       systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Merged pull requests")
@@ -88,18 +114,10 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     button.imagePosition = .imageLeading
     button.target = self
     button.action = #selector(toggle)
-    state.dates = GitHub.cachedDates()
     popover.behavior = .applicationDefined
     popover.animates = false
     popover.delegate = self
-    popover.contentViewController = NSHostingController(
-      rootView: Panel(
-        state: state,
-        selectInterval: { [weak self] interval in
-          UserDefaults.standard.set(interval.rawValue, forKey: "refreshSeconds")
-          self?.schedule(interval)
-        },
-        refresh: { [weak self] in self?.refresh() }))
+    popover.contentViewController = NSHostingController(rootView: panel())
     popover.contentSize = NSSize(width: 350, height: 260)
     let clock = Timer(
       fireAt: Calendar.current.dateInterval(of: .minute, for: Date())!.end,
@@ -109,23 +127,81 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(clockChanged(_:)), name: NSWorkspace.didWakeNotification,
       object: nil)
-    schedule(state.interval)
+    schedule(state.settings.refreshInterval)
     #if DEBUG
-      if CommandLine.arguments.contains("--smoke") { smokeSchedule() }
+      if Self.settingsSmokeFlag {
+        Task { await settingsSmoke() }
+        return
+      }
+      if Self.smokeFlag { smokeSchedule() }
     #endif
+    state.dates = GitHub.cachedDates()
     refresh(.launch)
+  }
+
+  private func panel() -> Panel {
+    Panel(
+      state: state,
+      apply: { [weak self] in self?.apply($0) },
+      refresh: { [weak self] in self?.refresh() },
+      openSettings: { [weak self] in self?.openSettings() },
+      closeSettings: { [weak self] in self?.closeSettings() },
+      reveal: { [weak self] in self?.revealSettings() })
+  }
+
+  private func loadSettings() {
+    let result = store.load()
+    state.settings = result.settings
+    state.issue = result.issue
+    if result.issue != nil { AppLog.app.error("settings load failed") }
+  }
+
+  private func apply(_ settings: AppSettings) {
+    guard settings != state.settings else { return }
+    if settings.refreshSeconds != state.settings.refreshSeconds {
+      schedule(settings.refreshInterval)
+    }
+    state.settings = settings
+    do {
+      try store.save(settings)
+      state.issue = nil
+    } catch {
+      AppLog.app.error("settings save failed")
+      state.issue = error as? SettingsError ?? .writeFailed
+    }
+    updateButton()
+  }
+
+  private func openSettings() {
+    state.showingSettings = true
+  }
+
+  private func closeSettings() {
+    state.showingSettings = false
+    updateButton()
+  }
+
+  private func revealSettings() {
+    let url = store.fileURL
+    if FileManager.default.fileExists(atPath: url.path) {
+      NSWorkspace.shared.activateFileViewerSelecting([url])
+    } else {
+      NSWorkspace.shared.open(url.deletingLastPathComponent())
+    }
   }
 
   private func schedule(_ interval: RefreshInterval) {
     AppLog.refresh.debug("scheduled interval_s=\(interval.rawValue)")
     timer?.invalidate()
-    state.interval = interval
     timer = Timer.scheduledTimer(
       timeInterval: TimeInterval(interval.rawValue), target: self, selector: #selector(tick),
       userInfo: nil, repeats: true)
   }
 
   @objc private func tick() {
+    #if DEBUG
+      if Self.settingsSmokeFlag { return }
+    #endif
     refresh(.timer)
   }
 
@@ -136,7 +212,7 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private func updateButton() {
     let now = Date()
     state.now = now
-    let start = Period.day.start(at: now, in: .current)
+    let start = state.settings.start(of: .day, at: now, calendar: .current)
     let today = state.dates.map { $0.count(where: { $0 >= start && $0 <= now }) }
     item.button?.title = " " + (today.map(String.init) ?? (loading ? "…" : "!"))
     item.button?.toolTip = state.message.isEmpty ? "Pull requests merged today" : state.message
@@ -213,6 +289,7 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
     outsideClickMonitor = nil
     closingPopover = false
+    state.showingSettings = false
     AppLog.app.debug("popover closed")
   }
 
@@ -252,19 +329,65 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       loading = false
       updateButton()
       #if DEBUG
-        if CommandLine.arguments.contains("--smoke") { await smoke() }
+        if Self.smokeFlag { await smoke() }
       #endif
     }
   }
 
   #if DEBUG
+    private func settingsSmoke() async {
+      defer {
+        try? FileManager.default.removeItem(at: store.fileURL.deletingLastPathComponent())
+        NSApp.terminate(nil)
+      }
+      guard let button = item.button, state.issue == nil, state.settings == .standard else {
+        fatalError("Settings smoke failed: isolated launch")
+      }
+      smokeSchedule()
+      state.message = ""
+      state.dates = [Date().addingTimeInterval(-3600), Date().addingTimeInterval(-600)]
+      updateButton()
+      do {
+        // The status item needs a layout pass before it can anchor a popover.
+        try await Task.sleep(for: .milliseconds(250))
+        button.performClick(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        guard popover.isShown else { fatalError("Settings smoke failed: popover did not open") }
+        openSettings()
+        var edited = state.settings
+        edited.day.startHour = 0
+        edited.day.bucketMinutes = 15
+        edited.week.startWeekday = 2
+        edited.week.bucketHours = 6
+        edited.month.startDay = 15
+        edited.month.bucketDays = 7
+        edited.refreshSeconds = 5
+        apply(edited)
+        try await Task.sleep(for: .milliseconds(500))
+        guard state.issue == nil, store.load().settings == edited, timer?.timeInterval == 5,
+          state.showingSettings, popover.isShown, NSApp.isActive,
+          let view = popover.contentViewController?.view.window?.contentView
+        else { fatalError("Settings smoke failed: settings panel or save") }
+        try capture(view, "popover-settings.png")
+        closeSettings()
+        try await Task.sleep(for: .milliseconds(500))
+        guard popover.isShown, !state.showingSettings, state.period == .day,
+          let chart = popover.contentViewController?.view.window?.contentView
+        else { fatalError("Settings smoke failed: return to chart") }
+        try capture(chart, "popover-chart.png")
+        print("Captured settings and returned to chart")
+      } catch {
+        fatalError("Settings smoke failed: capture or popover interaction")
+      }
+    }
+
     private func smokeSchedule() {
-      let initial = state.interval
-      for interval in [initial, .fiveSeconds, .tenMinutes, .thirtySeconds] {
+      let initial = state.settings.refreshInterval
+      for candidate in [initial, .fiveSeconds, .tenMinutes, .thirtySeconds] {
         let previous = timer
-        schedule(interval)
+        schedule(candidate)
         guard let timer, timer.isValid, previous?.isValid == false,
-          timer.timeInterval == TimeInterval(interval.rawValue)
+          timer.timeInterval == TimeInterval(candidate.rawValue)
         else { fatalError("Smoke failed: refresh schedule") }
         print("Scheduled refresh: \(Int(timer.timeInterval))s")
       }
@@ -288,7 +411,8 @@ final class PRBar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for period in Period.allCases {
           state.period = period
           print(
-            "\(period.title): \(Velocity(period, dates: dates, now: state.now).buckets.map(\.total))"
+            "\(period.title): "
+              + "\(Velocity(period, dates: dates, now: state.now, settings: state.settings).buckets.map(\.total))"
           )
           try await Task.sleep(for: .milliseconds(500))
           guard popover.isShown, let view = popover.contentViewController?.view.window?.contentView

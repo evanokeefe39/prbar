@@ -10,17 +10,51 @@ enum Period: Int, CaseIterable {
     case .month: "Month"
     }
   }
+}
 
-  func start(at now: Date, in calendar: Calendar) -> Date {
-    switch self {
+extension AppSettings {
+  // Resolve each local date independently. A skipped hour must not shift adjacent resets.
+  func dayStart(containing date: Date, calendar c: Calendar) -> Date {
+    c.date(
+      bySettingHour: day.startHour, minute: 0, second: 0, of: date,
+      matchingPolicy: .nextTime, repeatedTimePolicy: .first)!
+  }
+
+  func start(of period: Period, at now: Date, calendar c: Calendar) -> Date {
+    switch period {
     case .day:
-      let six = calendar.date(bySettingHour: 6, minute: 0, second: 0, of: now)!
-      return now < six ? calendar.date(byAdding: .day, value: -1, to: six)! : six
+      let configured = dayStart(containing: now, calendar: c)
+      if configured <= now { return configured }
+      let yesterday = c.date(byAdding: .day, value: -1, to: c.startOfDay(for: now))!
+      return dayStart(containing: yesterday, calendar: c)
     case .week:
-      let offset = 1 - calendar.component(.weekday, from: now)
-      return calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now))!
+      let today = c.startOfDay(for: now)
+      let weekday = c.component(.weekday, from: today)
+      let back = (weekday - week.startWeekday + 7) % 7
+      return c.date(byAdding: .day, value: -back, to: today)!
     case .month:
-      return calendar.dateInterval(of: .month, for: now)!.start
+      let today = c.startOfDay(for: now)
+      var parts = c.dateComponents([.year, .month], from: today)
+      parts.day = month.startDay
+      let thisMonth = c.startOfDay(for: c.date(from: parts) ?? today)
+      guard thisMonth > now else { return thisMonth }
+      return c.startOfDay(for: c.date(byAdding: .month, value: -1, to: thisMonth)!)
+    }
+  }
+
+  func nextBucket(after date: Date, period: Period, calendar c: Calendar) -> Date {
+    switch period {
+    case .day:
+      return c.date(byAdding: .minute, value: day.bucketMinutes, to: date)!
+    case .week where week.bucketHours == 1:
+      // Both copies of a repeated hour have their own bucket.
+      return c.date(byAdding: .hour, value: 1, to: date)!
+    case .week:
+      let hour = (c.component(.hour, from: date) / week.bucketHours + 1) * week.bucketHours
+      if hour == 24 { return c.dateInterval(of: .day, for: date)!.end }
+      return c.date(bySettingHour: hour, minute: 0, second: 0, of: date)!
+    case .month:
+      return c.startOfDay(for: c.date(byAdding: .day, value: month.bucketDays, to: date)!)
     }
   }
 }
@@ -55,30 +89,39 @@ struct Velocity {
     return buckets.last { fraction($0.start) <= position }
   }
 
-  init(_ period: Period, dates: [Date], now: Date, calendar c: Calendar = .current) {
+  init(
+    _ period: Period, dates: [Date], now: Date, settings: AppSettings = .standard,
+    calendar c: Calendar = .current
+  ) {
     self.now = now
-    let first = period.start(at: now, in: c)
+    let first = settings.start(of: period, at: now, calendar: c)
     start = first
-    let unit: Calendar.Component = period == .month ? .month : .day
-    let length = period == .week ? 7 : 1
-    let prior = c.date(byAdding: unit, value: -length, to: first)!
-    let next = c.date(byAdding: unit, value: length, to: first)!
-    end =
-      period == .day && c.isDate(first, inSameDayAs: now)
-      ? c.startOfDay(for: next) : next
-    // Calendar addition preserves wall time across DST. A missing month day exhausts the month.
-    let shifted = c.date(byAdding: unit, value: -length, to: now)!
-    let overflow =
-      period == .month && c.component(.day, from: shifted) != c.component(.day, from: now)
-    let cutoff = overflow ? first : shifted
+    let prior: Date
+    switch period {
+    case .day:
+      let yesterday = c.date(byAdding: .day, value: -1, to: c.startOfDay(for: first))!
+      prior = settings.dayStart(containing: yesterday, calendar: c)
+      end = c.isDate(first, inSameDayAs: now)
+        ? c.dateInterval(of: .day, for: now)!.end
+        : settings.dayStart(containing: now, calendar: c)
+    case .week:
+      prior = c.startOfDay(for: c.date(byAdding: .day, value: -7, to: first)!)
+      end = c.startOfDay(for: c.date(byAdding: .day, value: 7, to: first)!)
+    case .month:
+      prior = c.startOfDay(for: c.date(byAdding: .month, value: -1, to: first)!)
+      end = c.startOfDay(for: c.date(byAdding: .month, value: 1, to: first)!)
+    }
+    // Shift by the prior window's number of local dates, not by elapsed seconds
+    // or the named month. Custom months can straddle February in either direction.
+    let days = c.dateComponents([.day], from: c.startOfDay(for: prior), to: c.startOfDay(for: first)).day!
+    let cutoff = min(first, c.date(byAdding: .day, value: -days, to: now)!)
     priorCutoff = cutoff
     var baseline = 0
     var starts = [first]
-    let step: Calendar.Component = period == .day ? .hour : .day
-    while let last = starts.last, let boundary = c.date(byAdding: step, value: 1, to: last),
-      boundary <= now
-    {
+    var boundary = settings.nextBucket(after: first, period: period, calendar: c)
+    while boundary <= now {
       starts.append(boundary)
+      boundary = settings.nextBucket(after: boundary, period: period, calendar: c)
     }
     var counts = Array(repeating: 0, count: starts.count)
     for date in dates where date >= prior && date <= now {
