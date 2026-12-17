@@ -7,6 +7,7 @@ struct AppLog: Sendable {
   static let refresh = AppLog("refresh")
   static let cache = AppLog("cache")
   static let github = AppLog("github")
+  static let settings = AppLog("settings")
   private static let enabled = CommandLine.arguments.dropFirst().contains("--debug")
 
   private let category: String

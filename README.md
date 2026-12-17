@@ -36,15 +36,40 @@ The command reports the login item status and exits without opening PRBar. If ap
 
 PRBar counts pull requests you authored by merge time, whoever merged them. The line starts at zero and ends at the current time. Hover over elapsed intervals for their count and running total. Blank space after the dot is future time.
 
-- **Day** and the badge reset at 06:00 local time, independently of refresh. The hourly chart runs to midnight, then extends to 06:00 during the overnight hours.
+These are the default ranges and bucket sizes:
+
+- **Day** and the badge reset at 06:00 local time, independently of refresh. The hourly chart runs to midnight, then extends to the chosen reset hour overnight.
 - **Week** runs Sunday midnight to Sunday midnight, with daily counts.
 - **Month** runs from the first to the next first, with daily counts.
 
-The percentage compares the same local time last period, capped at the end of a shorter month. “New” means the prior count was zero; two zero counts show 0%. Updated shows the last successful refresh this session.
+The percentage compares the same local time on the same numbered day of the previous range, capped at the end of a shorter month. “New” means the prior count was zero; two zero counts show 0%. Updated shows the last successful refresh this session.
+
+## Settings
+
+Click the gear to change each tab’s start and bucket size. Changes apply immediately. **Done** returns to the chart. **Reveal settings.json** selects the file in Finder.
+
+PRBar creates `~/Library/Application Support/PRBar/settings.json` if missing, using your previous refresh choice if available. To edit the file by hand, **quit PRBar first**, keep all fields as integers, save, then reopen PRBar. These are the defaults:
+
+```json
+{
+  "day": { "startHour": 6, "bucketMinutes": 60 },
+  "week": { "startWeekday": 1, "bucketHours": 24 },
+  "month": { "startDay": 1, "bucketDays": 1 },
+  "refreshSeconds": 30
+}
+```
+
+| Tab | Start (local time) | Bucket size |
+| --- | --- | --- |
+| Day | Hour 0–23 | 15, 30 or 60 minutes |
+| Week | 1 (Sunday) through 7 (Saturday) | 1, 6, 12 or 24 hours |
+| Month | Day 1–28 | 1 or 7 days |
+
+`refreshSeconds` accepts 5, 10, 15, 30, 60, 300 or 600. PRBar saves changes atomically. If the file is invalid, PRBar leaves it untouched, uses defaults and shows the error in Settings. Picker changes then last only for the session. Quit and repair the file or move it aside to regenerate it.
 
 ## Refreshing
 
-PRBar shows cached merge dates when available, then refreshes on launch and every **30 seconds** by default. Use the interval menu beside **Refresh** to choose **5s, 10s, 15s, 30s, 1m, 5m, or 10m**. The countdown restarts immediately and PRBar remembers your choice across launches. Short intervals use more of your GitHub API quota.
+PRBar shows cached merge dates when available, then refreshes on launch and every **30 seconds** by default. Use **Settings → Auto refresh** to choose **5s, 10s, 15s, 30s, 1m, 5m, or 10m**. The countdown restarts immediately and PRBar remembers your choice across launches. Short intervals use more of your GitHub API quota.
 
 Click **Refresh** (⌘R) for a manual update. PRBar ignores clicks while an update is running or within five seconds of its start. Updates never overlap. A manual update restarts the automatic countdown.
 

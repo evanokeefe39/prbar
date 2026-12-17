@@ -1,27 +1,17 @@
 import AppKit
 import SwiftUI
 
-enum RefreshInterval: Int, CaseIterable {
-  case fiveSeconds = 5
-  case tenSeconds = 10
-  case fifteenSeconds = 15
-  case thirtySeconds = 30
-  case minute = 60
-  case fiveMinutes = 300
-  case tenMinutes = 600
-
-  var title: String { rawValue < 60 ? "\(rawValue)s" : "\(rawValue / 60)m" }
-}
-
 struct Dashboard: View {
   @Binding var period: Period
-  @Binding var interval: RefreshInterval
+  let settings: AppSettings
+  let issue: SettingsError?
   let dates: [Date]?
   let message: String
   let now: Date
   let updated: Date?
   @State private var hover: Double?
   let refresh: () -> Void
+  let openSettings: () -> Void
 
   var body: some View {
     VStack(spacing: 8) {
@@ -34,7 +24,7 @@ struct Dashboard: View {
       .pickerStyle(.segmented)
 
       if let dates {
-        let series = Velocity(period, dates: dates, now: now)
+        let series = Velocity(period, dates: dates, now: now, settings: settings)
         HStack(alignment: .firstTextBaseline, spacing: 6) {
           Text(series.total, format: .number)
             .font(.system(size: 28, weight: .semibold, design: .rounded))
@@ -82,19 +72,16 @@ struct Dashboard: View {
             .help(message)
         }
         Spacer(minLength: 0)
-        Picker("Auto refresh", selection: $interval) {
-          ForEach(RefreshInterval.allCases, id: \.self) { option in
-            Text(option.title).tag(option)
-          }
-        }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .fixedSize()
-        .help("Auto refresh every \(interval.title)")
         Button(action: refresh) {
           Label("Refresh", systemImage: "arrow.clockwise")
         }
         .keyboardShortcut("r")
+        Button(action: openSettings) {
+          Image(systemName: "gearshape")
+          if issue != nil { Image(systemName: "exclamationmark.triangle") }
+        }
+        .accessibilityLabel("Settings")
+        .help(issue?.localizedDescription ?? "Settings")
         Button("Quit") { NSApp.terminate(nil) }
           .keyboardShortcut("q")
       }
@@ -119,9 +106,19 @@ struct Dashboard: View {
   }
 
   private func detail(_ bucket: Velocity.Bucket) -> String {
-    let label =
-      period == .day
-      ? "\(axis(bucket.start))–\(axis(bucket.end))" : axis(bucket.start)
+    let label: String
+    if period == .day {
+      label = "\(axis(bucket.start))–\(axis(bucket.end))"
+    } else if period == .week, settings.week.bucketHours < 24 {
+      let times = bucket.start.formatted(date: .omitted, time: .shortened)
+        + "–" + bucket.end.formatted(date: .omitted, time: .shortened)
+      label = "\(axis(bucket.start)) \(times)"
+    } else if period == .month, settings.month.bucketDays > 1 {
+      let last = max(bucket.start, bucket.end.addingTimeInterval(-1))
+      label = "\(axis(bucket.start))–\(axis(last))"
+    } else {
+      label = axis(bucket.start)
+    }
     return "\(label) · \(bucket.count) merged · \(bucket.total) total"
   }
 
@@ -171,5 +168,90 @@ struct Dashboard: View {
     }
     .accessibilityLabel("\(period.title) cumulative merges")
     .accessibilityValue(series.buckets.map(detail).joined(separator: ", "))
+  }
+}
+
+struct SettingsPanel: View {
+  @Binding var settings: AppSettings
+  let issue: SettingsError?
+  let reveal: () -> Void
+  let done: () -> Void
+
+  var body: some View {
+    VStack(spacing: 8) {
+      HStack {
+        Text("Settings").font(.headline)
+        Spacer()
+        Picker("Auto refresh", selection: $settings.refreshSeconds) {
+          ForEach(RefreshInterval.allCases, id: \.rawValue) { interval in
+            Text(interval.title).tag(interval.rawValue)
+          }
+        }
+        .fixedSize()
+      }
+      Divider()
+      Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+        GridRow {
+          Color.clear.frame(width: 1, height: 1)
+          Text("Starts at")
+          Text("Bucket size")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        GridRow {
+          Text("Day")
+          Picker("Day start", selection: $settings.day.startHour) {
+            ForEach(0..<24, id: \.self) { hour in
+              Text(String(format: "%02d:00", hour)).tag(hour)
+            }
+          }
+          Picker("Day bucket size", selection: $settings.day.bucketMinutes) {
+            ForEach(DayBucket.allCases, id: \.rawValue) { bucket in
+              Text(bucket.title).tag(bucket.rawValue)
+            }
+          }
+        }
+        GridRow {
+          Text("Week")
+          Picker("Week start", selection: $settings.week.startWeekday) {
+            ForEach(1...7, id: \.self) { day in
+              Text(Calendar.current.weekdaySymbols[day - 1]).tag(day)
+            }
+          }
+          Picker("Week bucket size", selection: $settings.week.bucketHours) {
+            ForEach(WeekBucket.allCases, id: \.rawValue) { bucket in
+              Text(bucket.title).tag(bucket.rawValue)
+            }
+          }
+        }
+        GridRow {
+          Text("Month")
+          Picker("Month start", selection: $settings.month.startDay) {
+            ForEach(1...28, id: \.self) { day in Text("Day \(day)").tag(day) }
+          }
+          Picker("Month bucket size", selection: $settings.month.bucketDays) {
+            ForEach(MonthBucket.allCases, id: \.rawValue) { bucket in
+              Text(bucket.title).tag(bucket.rawValue)
+            }
+          }
+        }
+      }
+      .labelsHidden()
+      if let issue {
+        Text("Not saved. \(issue.localizedDescription)")
+          .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+      Divider()
+      HStack {
+        Button("Reveal settings.json", action: reveal)
+        Spacer()
+        Button("Done", action: done).keyboardShortcut(.defaultAction)
+      }
+    }
+    .controlSize(.small)
+    .pickerStyle(.menu)
+    .padding(16)
+    .frame(width: 350, height: 260)
   }
 }
